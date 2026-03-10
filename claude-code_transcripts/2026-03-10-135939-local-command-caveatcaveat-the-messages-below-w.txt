@@ -1,0 +1,95 @@
+ ▐▛███▜▌   Claude Code v2.1.72
+▝▜█████▛▘  Opus 4.6 · Claude Max
+  ▘▘ ▝▝    ~/personal/timaeus-work-test
+
+❯ /clear                                                                        
+  ⎿  (no content)
+
+❯ We are working on the items in @checklist.md. Lets work on the phase 5 item:  
+Full run with pythia-14m + pythia-70m                                           
+  ⎿  Read checklist.md (49 lines)
+
+⏺ Let me check the plan and orchestrator script to understand the current setup.
+
+⏺ Read 2 files (ctrl+o to expand)
+
+⏺ The orchestrator already defaults to both models. Let me check the venv exists
+   and run it.
+
+⏺ Read 2 files (ctrl+o to expand)
+
+⏺ Bash(.venv/bin/python run_all.py --models pythia-14m pythia-70m)
+  ⎿  Warning: You are sending unauthenticated requests to the HF Hub. Pleas
+     e set a HF_TOKEN to enable higher rate limits and faster downloads.
+     ============================================================
+     … +386 lines (ctrl+o to expand)
+  ⎿  (timeout 10m)
+
+⏺ Read 1 file (ctrl+o to expand)
+
+⏺ All three experiments completed successfully with both models. Here's a
+  summary of the results:
+
+  Experiment 1 — Behavioral Evaluation
+
+  ┌────────────┬──────────┐
+  │   Model    │ Accuracy │
+  ├────────────┼──────────┤
+  │ pythia-14m │ 0.620    │
+  ├────────────┼──────────┤
+  │ pythia-70m │ 0.654    │
+  └────────────┴──────────┘
+
+  Experiment 2 — Disambiguation
+
+  ┌────────────┬───────┬───────────────┐
+  │   Model    │ Score │ Pairs Correct │
+  ├────────────┼───────┼───────────────┤
+  │ pythia-14m │ 0.489 │ 67/137        │
+  ├────────────┼───────┼───────────────┤
+  │ pythia-70m │ 0.613 │ 84/137        │
+  └────────────┴───────┴───────────────┘
+
+  Experiment 3 — Probing (best test scores across layers)
+
+  ┌────────────────┬────────────┬────────────┐
+  │      Task      │ pythia-14m │ pythia-70m │
+  ├────────────────┼────────────┼────────────┤
+  │ depth (R²)     │ 0.721      │ 0.799      │
+  ├────────────────┼────────────┼────────────┤
+  │ validity       │ 0.915      │ 0.965      │
+  ├────────────────┼────────────┼────────────┤
+  │ top_of_stack   │ 0.770      │ 0.865      │
+  ├────────────────┼────────────┼────────────┤
+  │ correct_closer │ 0.838      │ 0.915      │
+  └────────────────┴────────────┴────────────┘
+
+  Both models encode stack structure (not just shallow heuristics), with
+  pythia-70m showing consistent improvements across all metrics. Total runtime
+  ~68s.
+
+  Let me update the checklist.
+
+⏺ Update(checklist.md)
+  ⎿  Added 5 lines, removed 1 line
+      41  ## Phase 5: Orchestration & Deliverables
+      42  - [x] Orchestrator script (run_all.py)
+      43  - [x] End-to-end verification with pythia-14m (all 3 experiment
+          s, ~13s total)
+      44 -- [ ] Full run with pythia-14m + pythia-70m                    
+      44 +- [x] Full run with pythia-14m + pythia-70m                    
+      45 +  - pythia-14m: acc=0.620, disambig=0.489, depth R²=0.72, top_o
+         +f_stack=0.77, correct_closer=0.84                              
+      46 +  - pythia-70m: acc=0.654, disambig=0.613, depth R²=0.80, top_o
+         +f_stack=0.87, correct_closer=0.92                              
+      47 +  - Both models: MODEL ENCODES STACK (not just shallow heuristi
+         +cs)                                                            
+      48 +  - pythia-70m shows consistent improvement across all metrics 
+      49  
+      50  ## Stretch: Training Checkpoint Analysis
+      51  - [ ] Probe at different Pythia training checkpoints
+
+⏺ Checklist updated. Phase 5 is now complete — only the stretch goals (training
+  checkpoint analysis) remain.
+
+✻ Cooked for 1m 40s

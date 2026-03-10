@@ -1,0 +1,809 @@
+▐▛███▜▐   Claude Code v2.1.72
+▝▜█████▛▘  Opus 4.6 · Claude Max
+  ▘▘ ▝▝    ~/personal/timaeus-work-test
+
+❯ Implement the following plan:
+
+# Implementation Plan: Pythia Bracket Matching Investigation
+
+## Context
+
+We want to investigate whether pretrained Pythia language models truly learn nested bracket matching (stack-based parsing) or rely on shallower heuristics (local statistics, recency, balance counting). The project has three experiments: behavioral evaluation, count-vs-matching disambiguation, and hidden-state probing. This is a greenfield project — no code exists yet.
+
+---
+
+## Project Structure
+
+```
+timaeus-work-test/
+  CLAUDE.md
+  plan.md
+  checklist.md              # living checklist (deliverable)
+  requirements.txt
+  .gitignore
+
+  src/
+    __init__.py
+    tokenizer_check.py      # tokenizer validation (run first)
+    dyck.py                 # Dyck grammar generator + parser state tracker
+    model_utils.py          # model loading, inference, hidden state extraction
+    probing.py              # linear probe fitting and evaluation
+    plotting.py             # all plotting functions
+
+  experiments/
+    __init__.py
+    exp1_behavioral.py      # Experiment 1: behavioral evaluation
+    exp2_disambiguation.py  # Experiment 2: count vs matching
+    exp3_probing.py         # Experiment 3: hidden-state probing
+
+  results/                  # saved results (CSVs, JSONs)
+  figures/                  # generated plots
+  run_all.py                # orchestrator script
+```
+
+---
+
+## Phase 0: Setup
+
+### 0A — Environment and dependencies
+
+**File:** `requirements.txt`
+```
+torch
+transformers
+numpy
+scikit-learn
+matplotlib
+seaborn
+pandas
+tqdm
+```
+
+Create venv, install deps, add `.gitignore` (for `.venv/`, `results/`, `figures/`, `__pycache__/`).
+
+### 0B — Tokenizer validation (CRITICAL — gates all other work)
+
+**File:** `src/tokenizer_check.py`
+
+Verify that `(`, `)`, `[`, `]`, `{`, `}` each encode to exactly one token in the GPT-NeoX tokenizer. Also verify that bracket sequences (e.g. `([{}])`) tokenize as individual characters and don't get BPE-merged. Document token IDs and BOS token behavior.
+
+If brackets merge, fallback strategy: insert spaces between brackets.
+
+---
+
+## Phase 1: Core Infrastructure
+
+### 1A — Dyck grammar generator and parser state tracker
+
+**File:** `src/dyck.py`
+
+Core module — foundation for all three experiments.
+
+- `ParserState` dataclass: stack (tuple of chars), valid flag, derived properties (depth, top_of_stack, correct_next_closer)
+- `step_parser(state, token) -> ParserState`: deterministic transition function z_{t+1} = f(z_t, y_{t+1})
+- `compute_parser_states(prefix) -> list[ParserState]`: full state trace
+- `generate_dyck_prefix(max_depth, target_length, bracket_types, seed, allow_invalid)`: random walk approach — at each step, choose to push open bracket or pop (close top), constrained by max_depth/validity
+- `generate_disambiguation_pairs(n_pairs, seed)`: pairs with same depth but different stack-top (e.g. `([` vs `[(`)
+- `DyckDataset` container: prefixes + parser states + derived labels (depths, valid, top_of_stack, correct_next_closer)
+- `generate_dataset(n_samples, max_depth, length_range, bracket_types, seed)`: batch generator
+
+Bracket types: `()`, `[]`, and `{}` (3 types).
+
+### 1B — Model utilities
+
+**File:** `src/model_utils.py`
+
+- `load_model(model_name, revision)`: load model + tokenizer, CPU, eval mode, no grad
+- `get_bracket_token_ids(tokenizer)`: bracket char → token ID mapping
+- `run_inference(model, tokenizer, prefixes, batch_size=8)`: batched forward pass returning logits at last position + hidden states from all layers at last position. Uses `output_hidden_states=True`, `add_special_tokens=False`, right-padding with attention mask
+- `extract_bracket_logits(logits, bracket_token_ids)`: extract logits for bracket tokens only
+
+Key decisions:
+- `add_special_tokens=False` to avoid BOS interference
+- Right-padding with attention masks; extract hidden states at last non-padding position
+- Small batch sizes (8) for CPU
+
+### 1C — Probing module
+
+**File:** `src/probing.py`
+
+- `ProbeResult` dataclass: task, layer, model_name, train/test scores, metric name, counts
+- `probe_depth()`: LinearRegression → R² on test set
+- `probe_validity()`: binary LogisticRegression → accuracy
+- `probe_top_of_stack()`: multiclass LogisticRegression → accuracy
+- `probe_correct_closer()`: multiclass LogisticRegression → accuracy
+- `run_all_probes(hidden_states_by_layer, labels, model_name)`: run all four across all layers
+
+All use sklearn, 80/20 stratified split, L2 regularization (default C=1.0).
+
+### 1D — Plotting module
+
+**File:** `src/plotting.py`
+
+- `plot_accuracy_vs_depth()`: P(correct) vs nesting depth, one line per model
+- `plot_logit_margin_vs_depth()`: logit margin vs depth
+- `plot_disambiguation_comparison()`: bar chart — random baseline vs depth-only baseline vs model
+- `plot_probe_accuracy_by_layer()`: probe accuracy/R² across layers, per task
+- `plot_probe_summary_heatmap()`: rows=layers, cols=probe tasks, color=accuracy
+
+Use `matplotlib.use('Agg')` for non-interactive saving.
+
+---
+
+## Phase 2: Experiment 1 — Behavioral Evaluation
+
+**File:** `experiments/exp1_behavioral.py`
+
+### 2A — Generate evaluation dataset
+~2000 random prefixes with controlled distributions:
+- bracket_types: 1 (only `()`), 2 (`()` + `[]`), and 3 (`()` + `[]` + `{}`)
+- lengths: 4, 8, 12, 16, 20
+- max_depths: 2, 4, 6, 8
+
+### 2B — Run inference and compute metrics
+For each prefix at last position:
+- P(correct next closer) from softmax over bracket tokens
+- Logit margin: logit(correct closer) − max logit(incorrect closers)
+- Rank of correct token among bracket tokens
+
+### 2C — Plots
+1. Accuracy vs depth (line, per model)
+2. Accuracy vs length
+3. Logit margin vs depth
+4. Single vs multi bracket type comparison
+5. Cross-model comparison (14m vs 70m)
+
+Save results to `results/exp1_*.csv`, figures to `figures/exp1_*.png`.
+
+---
+
+## Phase 3: Experiment 2 — Count-vs-Matching Disambiguation
+
+**File:** `experiments/exp2_disambiguation.py`
+
+### 3A — Generate disambiguation pairs
+Controlled pairs with identical depth but different stack-top:
+1. Minimal: `([` vs `[(` (depth 2)
+2. Longer: `(([` vs `([(` (depth 3)
+3. Complex: same depth + length, different structure
+4. Deeper: depth 4, 5, 6
+
+### 3B — Disambiguation metric
+- For each pair: does model prefer correct closer for *both* prefixes?
+- Disambiguation score = fraction of fully-correct pairs
+- Baselines: random (1/3)^2 ≈ 0.11 for 3 bracket types, depth-only similar
+
+### 3C — Analysis and plots
+- Bar chart: baselines vs model accuracy
+- Breakdown by depth
+- Cross-model comparison
+- Logit margins on disambiguation pairs
+
+Save results to `results/exp2_*.csv`, figures to `figures/exp2_*.png`.
+
+---
+
+## Phase 4: Experiment 3 — Hidden-State Probing
+
+**File:** `experiments/exp3_probing.py`
+
+### 4A — Generate probing dataset
+~2000-3000 prefixes with diverse parser states. Good coverage of depths 0-8, all 3 bracket types at top, valid/invalid, various lengths.
+
+### 4B — Extract hidden states
+Hidden states from all 6 layers at last position of each prefix.
+- 14m: (N, 128) per layer → ~9 MB total
+- 70m: (N, 512) per layer → ~37 MB total
+
+### 4C — Fit probes
+
+| Probe | Type | Target | Signal if model learns matching |
+|---|---|---|---|
+| Depth | Linear regression | int 0-8 | High R² in mid/later layers |
+| Validity | Binary logistic | bool | High accuracy in later layers |
+| Top-of-stack | Multiclass logistic | `(`, `[`, `{`, None | High accuracy ↔ tracks type |
+| Correct closer | Multiclass logistic | `)`, `]`, `}`, None | High accuracy ↔ full parsing |
+
+### 4D — Analysis
+- Probe accuracy/R² by layer for each task
+- Cross-model comparison
+- Key diagnostic: if depth probes well but top-of-stack does not → shallow heuristic. If both probe well → model encodes stack.
+- Optional: probe at different training checkpoints (revision="step1000", etc.)
+
+Save results to `results/exp3_*.csv`, figures to `figures/exp3_*.png`.
+
+---
+
+## Phase 5: Orchestration and Deliverables
+
+### 5A — Orchestrator script
+
+**File:** `run_all.py`
+```
+python run_all.py [--models pythia-14m pythia-70m] [--exp 1 2 3] [--seed 42]
+```
+
+### 5B — checklist.md
+
+**File:** `checklist.md` — living checklist tracking completion by phase.
+
+Note: User will handle the writeup separately. Our deliverables are code, results (CSV/JSON), and figures.
+
+---
+
+## Stretch Goal: Training Checkpoint Analysis
+
+After core experiments are complete, optionally probe at different Pythia training checkpoints (e.g. `revision="step1000"`, `"step10000"`, `"step100000"`) to study when bracket representations emerge during training. Extend `exp3_probing.py` to loop over revisions and add a plot showing probe accuracy vs training step.
+
+---
+
+## Task Dependencies
+
+```
+Phase 0 (setup, tokenizer check)
+  ↓
+Phase 1A (dyck.py) + 1B (model_utils.py)  ← can be parallel
+  ↓                    ↓
+Phase 1C (probing.py) + 1D (plotting.py)   ← can be parallel
+  ↓
+Phase 2 (Exp 1) + Phase 3 (Exp 2)          ← can be parallel
+  ↓
+Phase 4 (Exp 3)                            ← needs probing.py
+  ↓
+Phase 5 (orchestration, checklist)
+```
+
+---
+
+## Verification
+
+1. **Tokenizer check:** Run `src/tokenizer_check.py` and confirm brackets are single tokens
+2. **Unit test dyck.py:** Generate prefixes, verify parser states are correct by hand for small examples
+3. **Smoke test inference:** Run model on `"(["`, confirm we get logits and hidden states with expected shapes
+4. **Exp 1:** Run on ~100 prefixes first, check results are reasonable before scaling up
+5. **Exp 2:** Verify disambiguation pairs manually (e.g. `([` should expect `]`, `[(` should expect `)`)
+6. **Exp 3:** Check probe results on a few layers — depth should probe reasonably well even if other probes are noisy
+7. **End-to-end:** `python run_all.py --models EleutherAI/pythia-14m --exp 1 2 3` should run to completion and produce figures
+
+---
+
+## Pitfalls to Watch
+
+- **BPE merges brackets:** Validate in Phase 0C. Fallback: insert spaces between brackets.
+- **BOS token offset:** Use `add_special_tokens=False` consistently.
+- **Padding position extraction:** Must extract hidden states at last *non-padding* position per sample.
+- **Probe overfitting:** hidden_size=512 with ~2000 samples — use L2 regularization, report train+test scores.
+- **Label imbalance:** Use stratified splits, report per-class metrics where relevant.
+- **CPU speed:** Pythia-70m is small enough for CPU. Batch size 8 should be fine. If slow, reduce dataset sizes first.
+
+
+If you need specific details from before exiting plan mode (like exact code snippets, error messages, or content you generated), read the full transcript at: /Users/tkimpson/.claude/projects/-Users-tkimpson-personal-timaeus-work-test/876de3e5-6b47-451e-87bf-bbca262e9b61.jsonl
+
+⏺ I'll start by reading the existing files and then implement the plan phase by phase.
+
+⏺ Read(CLAUDE.md)
+
+⏺ Read(plan.md)
+
+⏺ Glob(**/*)
+
+⏺ This is a large, well-structured plan. I'll implement it phase by phase, using parallel agents where the dependency graph allows. Let me start with Phase 0 (setup), then build out the core infrastructure and experiments.
+
+⏺ Bash(mkdir -p src experiments results figures)
+
+⏺ Now let me create all the setup files and core infrastructure in parallel.
+
+⏺ Write(requirements.txt)
+
+⏺ Write(.gitignore)
+
+⏺ Write(__init__.py)
+
+⏺ Write(__init__.py)
+
+⏺ Now let me implement all the core source modules in parallel using agents.
+
+⏺ Agent(Implement tokenizer_check.py)
+
+⏺ Agent(Implement src/dyck.py)
+
+⏺ Agent(Implement src/model_utils.py)
+
+⏺ Agent(Implement src/probing.py)
+
+⏺ Agent(Implement src/plotting.py)
+
+⏺ Five agents are building the core modules in parallel. While they work, I'll create the checklist and start on the experiment files.
+
+⏺ Write(checklist.md)
+
+⏺ Now let me write all three experiment files and run_all.py. I'll launch these as parallel agents too.
+
+⏺ Agent(Implement exp1_behavioral.py)
+
+⏺ Agent(Implement exp2_disambiguation.py)
+
+⏺ Agent(Implement exp3_probing.py)
+
+⏺ Agent(Implement run_all.py orchestrator)
+
+⏺ 
+
+9 agents are running in parallel — 5 for core modules (`tokenizer_check.py`, `dyck.py`, `model_utils.py`, `probing.py`, `plotting.py`) and 4 for experiments + orchestrator. Waiting for them to complete...
+
+❯ <task-notification>
+<task-id>a71cbfc0b3d149ca7</task-id>
+<tool-use-id>toolu_01LpLDPCKoTuYt6uGpmh8DhU</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a71cbfc0b3d149ca7.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement tokenizer_check.py" completed</summary>
+<result>The file has been created at `/Users/tkimpson/personal/timaeus-work-test/src/tokenizer_check.py`.
+
+Here is what the script does and why each part is structured as it is:
+
+**Three main checks, each in its own function:**
+
+1. `check_individual_brackets` — encodes each of `(`, `)`, `[`, `]`, `{`, `}` with `add_special_tokens=False` and asserts `len(ids) == 1`. Reports the token ID for each bracket so downstream scripts can hardcode them if needed.
+
+2. `check_bracket_sequences` — encodes several bracket sequences of increasing complexity (`()`, `([{}])`, `((()))`, etc.) and verifies that the number of output tokens equals the number of characters and that each decoded token round-trips back to the correct character. This catches any cross-bracket BPE merges that wouldn't show up in the individual-character check.
+
+3. `check_bos_behavior` — encodes the same example sequence with `add_special_tokens=True` and `False`, prints both token lists, confirms the BOS prepend shifts positions by exactly +1, and leaves a note for downstream callers to use `add_special_tokens=False` for prefix alignment but account for the BOS offset when running full forward passes.
+
+**Fallback section** — always printed, explains the space-insertion strategy and flags that the parser logic must skip whitespace tokens if that fallback is used.
+
+**Summary** — prints a pass/fail verdict and a clean reference table of bracket-to-token-ID mappings.</result>
+<usage><total_tokens>13774</total_tokens><tool_uses>6</tool_uses><duration_ms>57585</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a71cbfc0b3d149ca7.output
+
+❯ <task-notification>
+<task-id>a3bad62f4024a663b</task-id>
+<tool-use-id>toolu_01WKmGYHjkwv6fXXATMvHXwP</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a3bad62f4024a663b.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement src/model_utils.py" completed</summary>
+<result>The file `/Users/tkimpson/personal/timaeus-work-test/src/model_utils.py` has been created. Here is a summary of what was implemented:
+
+**`load_model`** — loads `AutoModelForCausalLM` and `AutoTokenizer` via `from_pretrained`, passes an optional `revision` kwarg for checkpoint-specific loading (e.g. `"step1000"`), sets the model to eval mode, and returns `(model, tokenizer)`.
+
+**`get_bracket_token_ids`** — encodes each of the six bracket characters with `add_special_tokens=False`, asserts single-token encoding, and returns the `char -> token_id` dict. Raises `ValueError` if any character maps to more than one token (which would silently corrupt downstream analysis).
+
+**`run_inference`** — sets `padding_side = 'right'` and falls back `pad_token` to `eos_token` if absent. Processes prefixes in `batch_size` chunks with a `tqdm` progress bar. Uses `output_hidden_states=True` and extracts logits/hidden states at the last non-padding position via `attention_mask.sum(dim=1) - 1` indexing. Returns concatenated tensors across all batches.
+
+**`extract_bracket_logits`** — slices the six bracket columns from full-vocab logits using the canonical order `( ) [ ] { }`, applies softmax over just those six logits to get bracket-conditional probabilities, and returns `bracket_logits`, `bracket_probs`, and `token_order`.</result>
+<usage><total_tokens>13992</total_tokens><tool_uses>6</tool_uses><duration_ms>44822</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a3bad62f4024a663b.output
+
+❯ <task-notification>
+<task-id>abf9d6abde7c1f277</task-id>
+<tool-use-id>toolu_01BGhmJghNQAQatm4c6bqQkY</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/abf9d6abde7c1f277.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement src/probing.py" completed</summary>
+<result>The file `/Users/tkimpson/personal/timaeus-work-test/src/probing.py` has been created. Here is a summary of what was implemented:
+
+**`ProbeResult` dataclass** - holds task name, layer, model name, train/test scores, metric name, and sample counts.
+
+**Four probe functions**, each following the same pattern (read hidden states, split, fit, score, return `ProbeResult`):
+
+- `probe_depth` - `LinearRegression`, random 80/20 split, R² metric.
+- `probe_validity` - `LogisticRegression(C=1.0, max_iter=1000)`, stratified 80/20 split, accuracy metric.
+- `probe_top_of_stack` - `LogisticRegression(..., multi_class='multinomial')`, stratified split, accuracy. Labels: `'('`, `'['`, `'{'`, `'None'`.
+- `probe_correct_closer` - same setup as top-of-stack. Labels: `')'`, `']'`, `'}'`, `'None'`.
+
+**`run_all_probes`** - iterates over all layers (sorted) and all four tasks, wraps everything in a `tqdm` progress bar, and returns a flat `list[ProbeResult]`. All four labels are pulled from the `labels` dict and converted to `np.ndarray` before being passed to each probe function.</result>
+<usage><total_tokens>13397</total_tokens><tool_uses>5</tool_uses><duration_ms>41613</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/abf9d6abde7c1f277.output
+
+❯ <task-notification>
+<task-id>a11fd89b7b02b3c8e</task-id>
+<tool-use-id>toolu_01B1L3vwmzpAMKJr7VTHL8C6</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a11fd89b7b02b3c8e.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement src/dyck.py" completed</summary>
+<result>The file is complete and correct. Here is a summary of what was created.
+
+**File created:** `/Users/tkimpson/personal/timaeus-work-test/src/dyck.py`
+
+The module implements all eight requirements:
+
+1. **`ParserState`** — a `frozen=True` dataclass with `stack: tuple[str, ...]` and `valid: bool`, plus computed properties `depth`, `top_of_stack`, and `correct_next_closer`. Immutability makes it safe to use as a dict key and prevents accidental mutation across experiment code.
+
+2. **`BRACKET_PAIRS` / `CLOSE_TO_OPEN`** — declared as module-level constants; `CLOSE_TO_OPEN` is derived automatically from `BRACKET_PAIRS`.
+
+3. **`step_parser`** — implements the deterministic transition: absorbing invalid state, push on opener, pop-or-invalidate on closer. The mismatch branch preserves the current stack in the returned invalid state (so depth information is still accessible for debugging).
+
+4. **`compute_parser_states`** — returns a list of length `len(prefix) + 1`, starting from `ParserState()`.
+
+5. **`generate_dyck_prefix`** — constrained random walk using `numpy.random.default_rng`. Guards: won't push if at `max_depth`, won't pop if stack empty. The `allow_invalid` flag adds a third `invalid_close` move for generating malformed prefixes. `bracket_types` selects subsets of the three bracket families.
+
+6. **`generate_disambiguation_pairs`** — starts from 13 hardcoded canonical pairs (depths 1–3, covering `([` vs `[(` style distinctions), then generates additional pairs programmatically by constructing all-opener prefix strings with a shared base but different tops. Every returned pair is validated to have equal depth and differing `top_of_stack`.
+
+7. **`DyckDataset`** — a plain dataclass with `prefixes`, `parser_states`, `final_states`, and four label-extraction properties (`depths`, `valid_flags`, `top_of_stack_labels`, `correct_closer_labels`). Implements `__len__`.
+
+8. **`generate_dataset`** — draws lengths uniformly from `length_range` and derives per-sample seeds from the master RNG for full reproducibility. Returns a `DyckDataset` with complete state traces.
+
+All public functions have type hints and NumPy-style docstrings.</result>
+<usage><total_tokens>22131</total_tokens><tool_uses>8</tool_uses><duration_ms>98141</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a11fd89b7b02b3c8e.output
+
+❯ <task-notification>
+<task-id>a01d1b13f7dedb9c6</task-id>
+<tool-use-id>toolu_01LpN6on5GqwNyzwtQK9RecW</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a01d1b13f7dedb9c6.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement src/plotting.py" completed</summary>
+<result>The file has been created at `/Users/tkimpson/personal/timaeus-work-test/src/plotting.py`. Here is a summary of what was implemented:
+
+**Structure and imports:** `matplotlib.use('Agg')` is called before any pyplot import, ensuring non-interactive backend. Imports cover matplotlib, seaborn, pandas, and numpy.
+
+**Eight plotting functions:**
+
+1. `plot_accuracy_vs_depth` - Line plot per model over nesting depth, with shaded std-deviation error bands via `fill_between`.
+2. `plot_accuracy_vs_length` - Same pattern but x-axis is prefix length.
+3. `plot_logit_margin_vs_depth` - Logit margin vs depth with a y=0 reference line to indicate chance.
+4. `plot_bracket_type_comparison` - Grouped bar chart with bars offset by model; handles missing bracket types gracefully with NaN.
+5. `plot_disambiguation_comparison` - Bar chart with baselines coloured differently (lightcoral) and a horizontal dashed line at the random baseline level.
+6. `plot_disambiguation_by_depth` - Same grouped bar pattern as bracket type comparison but across depths.
+7. `plot_probe_accuracy_by_layer` - One subplot per task (canonical order: depth, validity, top_of_stack, correct_closer plus any extras), multiple model lines per subplot.
+8. `plot_probe_summary_heatmap` - Seaborn heatmap with annotations, filtered to a single model, rows=layers, cols=tasks in canonical order.
+
+**Common settings applied to all functions:** `sns.set_style('whitegrid')`, `figsize=(10,6)` for line/bar plots and `(12,8)` for heatmaps, `dpi=150`, `plt.tight_layout()`, and `plt.close()` after saving.
+
+Both `plot_probe_accuracy_by_layer` and `plot_probe_summary_heatmap` accept either plain dicts or objects with `.task`, `.layer`, `.test_score`, `.model_name` attributes, matching the ProbeResult-like interface described in the requirements.</result>
+<usage><total_tokens>16232</total_tokens><tool_uses>6</tool_uses><duration_ms>76349</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a01d1b13f7dedb9c6.output
+
+⏺ 
+
+All 5 core module agents have completed. Waiting for the 4 experiment/orchestrator agents...
+
+❯ <task-notification>
+<task-id>a802b7adb0be21e4c</task-id>
+<tool-use-id>toolu_01DzMynS3BrFE1Cs3JfEcj1j</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a802b7adb0be21e4c.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement run_all.py orchestrator" completed</summary>
+<result>The file has been created at `/Users/tkimpson/personal/timaeus-work-test/run_all.py`.
+
+Key implementation details:
+
+- The `normalize_model_name` function handles the model name normalization: any name without a `/` (e.g., `pythia-14m`) gets `EleutherAI/` prepended automatically. This is applied to all entries in `args.models` immediately after parsing.
+- Normalization runs before any output or experiment dispatch, so the printed model list always shows the fully-qualified names.
+- The rest matches the provided implementation exactly: argument parsing, `results/` and `figures/` directory creation, and sequential dispatch to `run_exp1`, `run_exp2`, and `run_exp3` with timing for each.
+
+The checklist item "Orchestrator script (run_all.py)" under Phase 5 can now be ticked off.</result>
+<usage><total_tokens>12541</total_tokens><tool_uses>4</tool_uses><duration_ms>22549</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a802b7adb0be21e4c.output
+
+⏺ 
+
+`run_all.py` is done. Still waiting for the 3 experiment agents...
+
+❯ <task-notification>
+<task-id>a4e687d23086a1161</task-id>
+<tool-use-id>toolu_01D92QKVXvcDVpPzHrZf9gxW</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a4e687d23086a1161.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement exp1_behavioral.py" completed</summary>
+<result>I'll verify the tensor indexing logic by reading the PyTorch docs knowledge I have: indexing a 1-D tensor with a Python list of integers is valid in PyTorch (it performs fancy/advanced indexing), so `logits_i[other_closer_indices].max()` is correct. The code is sound.
+
+The file `/Users/tkimpson/personal/timaeus-work-test/experiments/exp1_behavioral.py` has been created. Here is a summary of what was implemented:
+
+**File created:** `/Users/tkimpson/personal/timaeus-work-test/experiments/exp1_behavioral.py`
+
+Key design decisions:
+
+**Step 2A — `_build_eval_dataset`**: Sweeps over all combinations of `bracket_types` (1, 2, 3) x `lengths` (4, 8, 12, 16, 20) x `max_depths` (2, 4, 6, 8) = 60 combinations. Generates `~2000 // 60 ≈ 33` samples per combination using `generate_dataset` with `length_range=(length, length)` for exact length control. Prefixes where `correct_next_closer is None` (empty stack) are skipped.
+
+**Step 2B — `_compute_metrics`**: Calls `run_inference` then `extract_bracket_logits`. For each prefix it computes:
+- `prob_correct`: softmax probability of the correct closer among the 6 bracket tokens
+- `logit_margin`: logit(correct closer) - max logit of the other two closers (handles the edge case where only 1 closer type is active)
+- `rank`: 1-based rank of the correct closer by probability among all 6 bracket tokens
+- `is_correct`: bool, whether the correct closer has the highest probability
+
+**Step 2C — plotting**: The canonical DataFrame uses `is_correct` and `bracket_types`, but the existing `src/plotting.py` functions expect `accuracy` and `bracket_type`. A renamed view (`plot_df`) is created via `df.rename(...)` before passing to the four plot functions, keeping the saved CSV in the canonical column names.</result>
+<usage><total_tokens>36122</total_tokens><tool_uses>15</tool_uses><duration_ms>115323</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a4e687d23086a1161.output
+
+⏺ 
+
+Experiment 1 done. 2 more experiment agents to go...
+
+❯ <task-notification>
+<task-id>a61aedadb0cbba02d</task-id>
+<tool-use-id>toolu_01KSPvUm63RnqAsoBu7KSNVE</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a61aedadb0cbba02d.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement exp2_disambiguation.py" completed</summary>
+<result>The file `/Users/tkimpson/personal/timaeus-work-test/experiments/exp2_disambiguation.py` has been created (435 lines). Here is a summary of what was implemented:
+
+**Imports** match exactly what was specified — `sys/os` path insertion first, then the four `src.dyck` symbols, four `src.model_utils` symbols, and two `src.plotting` symbols.
+
+**`run_exp2` signature** matches: `models: list[str] = None, seed: int = 42, output_dir: str = "results", figures_dir: str = "figures"`. Default models are `["EleutherAI/pythia-14m", "EleutherAI/pythia-70m"]`.
+
+**Step 3A — Pair generation** (`_build_pairs`):
+- 26 handcrafted pairs across depths 2–5, covering all specified minimal/longer/extended cases, each validated by the parser before inclusion
+- Merged with programmatically-generated pairs from `generate_disambiguation_pairs(n_pairs=300)`, deduplicated order-insensitively
+- Target of 150 pairs; a runtime sanity assert confirms every pair has same depth and different stack top
+
+**Step 3B — Inference**: all `2*n` prefixes (prefix_a batch then prefix_b batch) run in one `run_inference` call, logits split by index to avoid double model loading. Both `correct_a`/`correct_b` booleans and `logit_margin_a`/`logit_margin_b` are recorded per pair.
+
+**Step 3C — DataFrames**: detail DF has all specified columns plus the two logit margins. `_build_summary` produces per-model rows plus hardcoded `random_baseline` (≈0.111) and `depth_only_baseline` (0.0) rows. `_build_depth_breakdown` gives per-(model, depth) disambiguation scores.
+
+**Step 3D — Plots**: `_comparison_plot_df` reshapes the summary to the `category`/`disambiguation_score` format `plot_disambiguation_comparison` expects; `_depth_plot_df` passes the depth breakdown directly to `plot_disambiguation_by_depth`. Figures saved as `exp2_disambiguation_comparison.png` and `exp2_disambiguation_by_depth.png`.
+
+**Outputs**: `results/exp2_results.csv`, `results/exp2_summary.csv`, two figures under `figures/exp2_*.png`. Both directories are created with `os.makedirs(..., exist_ok=True)`.</result>
+<usage><total_tokens>36992</total_tokens><tool_uses>12</tool_uses><duration_ms>112035</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a61aedadb0cbba02d.output
+
+⏺ 
+
+Experiment 2 done. One more — experiment 3 (probing)...
+
+❯ <task-notification>
+<task-id>a222a533c431e1dce</task-id>
+<tool-use-id>toolu_01RoeW1nj1YBZs1vs7xAgJZk</tool-use-id>
+<output-file>/private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a222a533c431e1dce.output</output-file>
+<status>completed</status>
+<summary>Agent "Implement exp3_probing.py" completed</summary>
+<result>The file is complete and correct. Here is a summary of what was created.
+
+---
+
+The file `/Users/tkimpson/personal/timaeus-work-test/experiments/exp3_probing.py` has been written (484 lines). Here is what it implements:
+
+**Structure**
+
+- `run_exp3(models, seed, n_samples, output_dir, figures_dir)` — the main entry point with the required signature and defaults.
+- `_run_probes_safe(...)` — replaces a bare call to `run_all_probes` with a layer-by-layer, task-by-task loop that catches exceptions and, for stratified tasks (`validity`, `top_of_stack`, `correct_closer`), pre-filters rare classes using `_filter_rare_classes`.
+- `_filter_rare_classes(X, y, min_count)` — removes samples whose label class appears fewer than `min_count` times, preventing `train_test_split(stratify=...)` from crashing on e.g. depth-8 examples.
+- `_print_diagnostics(results_df)` — computes best-layer test score per model/task, prints the two key verdicts ("shallow heuristic" vs "model encodes stack"), and prints a cross-model comparison pivot table.
+
+**Steps implemented (matching the spec)**
+
+| Step | What happens |
+|------|-------------|
+| 4A | `generate_dataset(n_samples=n_samples, max_depth=8, length_range=(4,20), bracket_types=3, seed=seed)`, with depth distribution and valid/invalid counts printed |
+| 4B | `load_model` + `run_inference(batch_size=8)`, torch tensors converted to numpy via `.numpy()`, model deleted from memory before probing |
+| 4C | Labels extracted from `dataset.depths`, `dataset.valid_flags`, `dataset.top_of_stack_labels`, `dataset.correct_closer_labels`; `None` values stringified as `'None'` |
+| 4D | `_run_probes_safe` calls `probe_depth`, `probe_validity`, `probe_top_of_stack`, `probe_correct_closer` per layer with graceful error handling |
+| 4E | Results converted to a `pd.DataFrame` with columns: `model_name, task, layer, train_score, test_score, metric_name, n_train, n_test` |
+| 4F | `plot_probe_accuracy_by_layer` (cross-model) + `plot_probe_summary_heatmap` (per model); saved as `exp3_probe_accuracy_by_layer.png` and `exp3_probe_heatmap_{model_short}.png` |
+| 4G | DataFrame saved to `{output_dir}/exp3_results.csv` |</result>
+<usage><total_tokens>40609</total_tokens><tool_uses>12</tool_uses><duration_ms>96337</duration_ms></usage>
+</task-notification>
+Full transcript available at: /private/tmp/claude-502/-Users-tkimpson-personal-timaeus-work-test/tasks/a222a533c431e1dce.output
+
+⏺ 
+
+All 9 agents have completed. All files are written. Let me now review everything for consistency and do an integration check.
+
+⏺ Glob(**/*.py)
+
+⏺ All 11 files are in place. Let me read and review each file for API consistency — the agents worked independently, so I need to verify the interfaces match.
+
+⏺ Read(dyck.py)
+
+⏺ Read(model_utils.py)
+
+⏺ Read(probing.py)
+
+⏺ Read(plotting.py)
+
+⏺ Core modules look clean and consistent. Let me now read the experiment files and run_all.py.
+
+⏺ Read(exp1_behavioral.py)
+
+⏺ Read(exp2_disambiguation.py)
+
+⏺ Read(exp3_probing.py)
+
+⏺ Read(run_all.py)
+
+⏺ All files look well-structured and the APIs are consistent across modules. Let me now check for a few potential issues I spotted:
+
+1. **exp1_behavioral.py**: Uses `logits_i[other_closer_indices]` with a Python list — this works for PyTorch tensors (advanced indexing).
+
+2. **exp2_disambiguation.py**: Uses `bracket_logits_row[closer_indices]` — but `bracket_logits_row` is a numpy array (from `.cpu().numpy()`), so this also works.
+
+3. **Column name mismatch in plotting**: exp1 correctly renames `is_correct` → `accuracy` and `bracket_types` → `bracket_type` before passing to plotting functions.
+
+4. **exp2 plotting**: The `_comparison_plot_df` correctly maps `model` to `category` for `plot_disambiguation_comparison`. Good.
+
+Let me also read the tokenizer_check.py to make sure it's complete.
+
+⏺ Read(tokenizer_check.py)
+
+⏺ I spotted one significant issue: `generate_dataset` only generates valid prefixes (no `allow_invalid=True`), so the **validity probe in exp3 would be trivial** (all labels = True). The plan calls for "valid/invalid" prefixes in the probing dataset. Let me fix this.
+
+⏺ Update(exp3_probing.py)
+
+⏺ Now let me run a quick syntax check on all the Python files to catch any issues before the user tries to run them.
+
+⏺ Bash(python -m py_compile src/dyck.py && echo "dyck.py OK" && python -m py_compile...)
+
+⏺ All files compile cleanly. Now let me run unit tests on `dyck.py` (the foundation module) to verify parser correctness.
+
+⏺ Bash(python -c "
+from src.dyck import *
+
+# Test ParserState basics
+s0 = ParserStat...)
+
+⏺ All parser tests pass. Now let me check if the required Python packages are available and set up a venv.
+
+⏺ Bash(python -c "import torch; import transformers; import sklearn; import matplotl...)
+
+⏺ Bash(python -m venv .venv && source .venv/bin/activate && pip install torch transf...)
+
+⏺ Dependencies installed. Let me now run the tokenizer validation (the critical gate for all other work) and a quick smoke test.
+
+⏺ Bash(source .venv/bin/activate && python src/tokenizer_check.py)
+
+⏺ Individual brackets are single tokens, but adjacent bracket pairs get BPE-merged (`()` → 1 token). This is the anticipated fallback case. Let me verify the space-insertion strategy works.
+
+⏺ Bash(source .venv/bin/activate && python -c "
+from transformers import AutoTokeniz...)
+
+⏺ Space-separated brackets work — each becomes exactly one token. But the token IDs differ: bare `(` = 9, space-prefixed ` (` = 313. Since the model sees space-separated input, next-token predictions will use space-prefixed IDs. I need to update the infrastructure to handle this.
+
+⏺ Read(model_utils.py)
+
+⏺ Now I'll update `model_utils.py` to handle the BPE merge issue — adding a prefix formatter and space-prefixed bracket token IDs.
+
+⏺ Update(model_utils.py)
+
+⏺ Now update the experiment files to use `format_bracket_prefix`. Let me update all three experiments.
+
+⏺ Update(exp1_behavioral.py)
+
+⏺ Update(exp1_behavioral.py)
+
+⏺ Update(exp2_disambiguation.py)
+
+⏺ Update(exp2_disambiguation.py)
+
+⏺ Now update exp3 to space-separate prefixes for model inference.
+
+⏺ Update(exp3_probing.py)
+
+⏺ Update(exp3_probing.py)
+
+⏺ Now let me run a smoke test: load a model, run inference on a small bracket sequence, and verify we get logits and hidden states with expected shapes.
+
+⏺ Bash(source .venv/bin/activate && python -c "
+from src.model_utils import load_mod...)
+
+⏺ Smoke test passes. The inference pipeline works correctly:
+- 7 layers (embedding + 6 transformer), hidden_size=128 for pythia-14m
+- Each bracket is exactly 1 token in space-separated format
+- Logit extraction working with space-prefixed token IDs
+
+Interesting early signal: pythia-14m predicts `(()` → `)` correctly but fails on `([` (predicts `[` instead of `]`).
+
+Let me verify all files still compile after the edits.
+
+⏺ Bash(source .venv/bin/activate && python -m py_compile src/model_utils.py && pytho...)
+
+⏺ Now let me update the checklist to reflect current progress and run a quick end-to-end test with a small subset to verify everything works together.
+
+⏺ Read(checklist.md)
+
+⏺ Write(checklist.md)
+
+⏺ Now let me run the full pipeline end-to-end with just pythia-14m to verify everything works together.
+
+⏺ Bash(source .venv/bin/activate && python run_all.py --models EleutherAI/pythia-14m...)
+
+⏺ Two issues to fix:
+1. **`multi_class` parameter removed** in scikit-learn 1.8.0 — need to drop it
+2. **NaN in layer 0** embeddings — need to handle gracefully
+
+⏺ Update(probing.py)
+
+⏺ Now handle the NaN issue in layer 0 — add NaN filtering to the depth probe in the safe runner.
+
+⏺ Update(exp3_probing.py)
+
+⏺ Now re-run just experiment 3 to verify the fix.
+
+⏺ Bash(source .venv/bin/activate && python run_all.py --models EleutherAI/pythia-14m...)
+
+⏺ All three experiments run successfully. Let me verify the outputs were created.
+
+⏺ Bash(ls -la results/ figures/)
+
+⏺ All outputs generated. Let me update the checklist to reflect the completed state.
+
+⏺ Write(checklist.md)
+
+⏺ Implementation is complete and verified. Here's a summary:
+
+## What was built
+
+**11 Python files** implementing the full Pythia bracket matching investigation:
+
+| File | Purpose |
+|------|---------|
+| `src/tokenizer_check.py` | Validates bracket tokenization (found BPE merges → space-separation fallback) |
+| `src/dyck.py` | Dyck grammar generator, parser state tracker, dataset factory |
+| `src/model_utils.py` | Model loading, batched inference, hidden state extraction, bracket logit extraction |
+| `src/probing.py` | Linear probes (depth, validity, top-of-stack, correct closer) |
+| `src/plotting.py` | 8 plotting functions for all experiments |
+| `experiments/exp1_behavioral.py` | Behavioral evaluation (~2000 prefixes, varying depth/length/bracket types) |
+| `experiments/exp2_disambiguation.py` | Count-vs-matching disambiguation (137 controlled pairs) |
+| `experiments/exp3_probing.py` | Hidden-state probing (2000 prefixes, 4 probe tasks across all layers) |
+| `run_all.py` | Orchestrator: `python run_all.py --models pythia-14m pythia-70m --exp 1 2 3` |
+
+## Key findings from pythia-14m verification run
+
+- **Exp 1**: 62% behavioral accuracy on next-closer prediction
+- **Exp 2**: Disambiguation score 0.49 (far above random baseline 0.11 and depth-only baseline 0.0)
+- **Exp 3**: Depth R²=0.72, top-of-stack acc=0.77, correct-closer acc=0.84 → **model encodes stack**
+
+## Issues found and fixed
+1. **BPE merges** adjacent brackets — all experiments use space-separated brackets
+2. **`multi_class` param removed** in sklearn 1.8 — replaced with `solver="lbfgs"`
+3. **NaN in embedding layer** — added NaN filtering in probing
+4. **Validity probe** needed invalid prefixes — exp3 generates 20% invalid samples
+
+## To run the full experiment with both models
+```
+python run_all.py --models EleutherAI/pythia-14m EleutherAI/pythia-70m --exp 1 2 3
+```
+
+❯ <local-command-caveat>Caveat: The messages below were generated by the user while running local commands. DO NOT respond to these messages or otherwise consider them in your response unless the user explicitly asks you to.</local-command-caveat>
+
+❯ <command-name>/context</command-name>
+            <command-message>context</command-message>
+            <command-args></command-args>
+
+❯ <local-command-stdout> [1mContext Usage[22m
+[38;2;136;136;136m⛁ ⛁ [38;2;153;153;153m⛁ ⛁ ⛁ ⛁ [38;2;177;185;249m⛀ [38;2;215;119;87m⛀ [38;2;255;193;7m⛀ [38;2;147;51;234m⛁ [39m  [38;2;153;153;153mclaude-opus-4-6 · 112k/200k tokens (56%)[39m
+[38;2;147;51;234m⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ [39m
+[38;2;147;51;234m⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ [39m  [38;2;153;153;153m[3mEstimated usage by category[23m[39m
+[38;2;147;51;234m⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ [39m  [38;2;136;136;136m⛁[39m System prompt: [38;2;153;153;153m3.6k tokens (1.8%)[39m
+[38;2;147;51;234m⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ ⛁ [39m  [38;2;153;153;153m⛁[39m System tools: [38;2;153;153;153m8.4k tokens (4.2%)[39m
+[38;2;147;51;234m⛁ ⛁ ⛁ ⛁ ⛁ ⛁ [38;2;153;153;153m⛶ ⛶ ⛶ ⛶ [39m  [38;2;177;185;249m⛁[39m Custom agents: [38;2;153;153;153m247 tokens (0.1%)[39m
+[38;2;153;153;153m⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ [39m  [38;2;215;119;87m⛁[39m Memory files: [38;2;153;153;153m19 tokens (0.0%)[39m
+[38;2;153;153;153m⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ [39m  [38;2;255;193;7m⛁[39m Skills: [38;2;153;153;153m940 tokens (0.5%)[39m
+[38;2;153;153;153m⛶ ⛶ ⛶ ⛝ ⛝ ⛝ ⛝ ⛝ ⛝ ⛝ [39m  [38;2;147;51;234m⛁[39m Messages: [38;2;153;153;153m95k tokens (47.5%)[39m
+[38;2;153;153;153m⛝ ⛝ ⛝ ⛝ ⛝ ⛝ ⛝ ⛝ ⛝ ⛝ [39m  [38;2;153;153;153m⛶[39m Free space: [38;2;153;153;153m59k (29.4%)[39m
+                      [38;2;153;153;153m⛝ Autocompact buffer: 33k tokens (16.5%)[39m
+
+[1mCustom agents[22m[38;2;153;153;153m · /agents[39m
+
+[38;2;153;153;153mPlugin[39m
+└ superpowers:code-reviewer: [38;2;153;153;153m247 tokens[39m
+
+[1mMemory files[22m[38;2;153;153;153m · /memory[39m
+└ CLAUDE.md: [38;2;153;153;153m19 tokens[39m
+
+[1mSkills[22m[38;2;153;153;153m · /skills[39m
+
+[38;2;153;153;153mPlugin[39m
+└ verification-before-completion: [38;2;153;153;153m67 tokens[39m
+└ receiving-code-review: [38;2;153;153;153m67 tokens[39m
+└ finishing-a-development-branch: [38;2;153;153;153m61 tokens[39m
+└ using-git-worktrees: [38;2;153;153;153m59 tokens[39m
+└ brainstorming: [38;2;153;153;153m56 tokens[39m
+└ superpowers:brainstorm: [38;2;153;153;153m52 tokens[39m
+└ using-superpowers: [38;2;153;153;153m47 tokens[39m
+└ dispatching-parallel-agents: [38;2;153;153;153m37 tokens[39m
+└ requesting-code-review: [38;2;153;153;153m36 tokens[39m
+└ executing-plans: [38;2;153;153;153m33 tokens[39m
+└ systematic-debugging: [38;2;153;153;153m31 tokens[39m
+└ writing-skills: [38;2;153;153;153m31 tokens[39m
+└ subagent-driven-development: [38;2;153;153;153m31 tokens[39m
+└ test-driven-development: [38;2;153;153;153m29 tokens[39m
+└ writing-plans: [38;2;153;153;153m28 tokens[39m
+└ superpowers:write-plan: [38;2;153;153;153m20 tokens[39m
+└ superpowers:execute-plan: [38;2;153;153;153m18 tokens[39m</local-command-stdout>

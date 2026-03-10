@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:openreview.net)",
+      "WebSearch",
+      "Bash(python -m py_compile src/dyck.py && echo \"dyck.py OK\" && python -m py_compile src/model_utils.py && echo \"model_utils.py OK\" && python -m py_compile src/probing.py && echo \"probing.py OK\" && python -m py_compile src/plotting.py && echo \"plotting.py OK\" && python -m py_compile src/tokenizer_check.py && echo \"tokenizer_check.py OK\" && python -m py_compile experiments/exp1_behavioral.py && echo \"exp1.py OK\" && python -m py_compile experiments/exp2_disambiguation.py && echo \"exp2.py OK\" && python -m py_compile experiments/exp3_probing.py && echo \"exp3.py OK\" && python -m py_compile run_all.py && echo \"run_all.py OK\")",
+      "Bash(python -c \"import torch; import transformers; import sklearn; import matplotlib; import seaborn; import pandas; import tqdm; print\\('All dependencies available'\\)\")",
+      "Bash(source .venv/bin/activate && python run_all.py --models EleutherAI/pythia-14m --exp 3 --seed 42 2>&1)"
+    ]
+  }
+}
